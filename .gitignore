@@ -6,3 +6,6 @@ node_modules/
 .onehop/
 coverage/
 .DS_Store
+examples/keys/
+examples/ledger.jsonl
+examples/clients.json

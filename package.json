@@ -1,0 +1,40 @@
+{
+  "name": "onehop",
+  "version": "0.1.0",
+  "description": "Credential layer for AI agents. Every tool call gets a short lived, signed, single use pass bound to one tool, the exact arguments and the full actor chain, issued only when the user's policy and the agent's allowlist both allow it.",
+  "type": "module",
+  "bin": {
+    "onehop": "bin/onehop.js"
+  },
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "engines": {
+    "node": ">=22.5"
+  },
+  "license": "MIT",
+  "author": "Kalmár Dániel",
+  "repository": "github:kalmardani/onehop",
+  "files": [
+    "bin/",
+    "src/",
+    "examples/",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "SECURITY.md"
+  ],
+  "scripts": {
+    "test": "node --test --test-timeout=120000"
+  },
+  "keywords": [
+    "ai-agents",
+    "mcp",
+    "authorization",
+    "jwt",
+    "eddsa",
+    "capability",
+    "audit-log"
+  ]
+}

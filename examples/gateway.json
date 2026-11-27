@@ -1,0 +1,17 @@
+{
+  "user": "alice",
+  "agents": ["assistant"],
+  "broker": {
+    "mode": "local",
+    "keys": "keys",
+    "policy": "policy.json",
+    "audit": "audit.sqlite",
+    "ttl": 60
+  },
+  "servers": {
+    "office": {
+      "command": "node",
+      "args": ["tool-server.js", "--jwks", "keys/jwks.json", "--ledger", "ledger.jsonl"]
+    }
+  }
+}

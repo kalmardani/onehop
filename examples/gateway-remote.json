@@ -1,0 +1,14 @@
+{
+  "user": "alice",
+  "broker": {
+    "mode": "remote",
+    "url": "http://127.0.0.1:8787",
+    "token_env": "ONEHOP_BROKER_TOKEN"
+  },
+  "servers": {
+    "office": {
+      "command": "node",
+      "args": ["tool-server.js", "--jwks", "keys/jwks.json", "--ledger", "ledger.jsonl"]
+    }
+  }
+}

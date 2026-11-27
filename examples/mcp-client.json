@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "onehop": {
+      "command": "npx",
+      "args": ["-y", "github:kalmardani/onehop", "mcp", "gateway", "--config", "/absolute/path/to/gateway.json"]
+    }
+  }
+}
