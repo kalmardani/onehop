@@ -249,10 +249,11 @@ Conditions are evaluated in this order, the first failing one gives the deny rea
 
 | Check, in order | Fails with |
 |---|---|
+| a pass is present | `missing_pass` |
 | three base64url parts, size cap | `malformed` |
-| header is a closed set, `typ` | `bad_header` |
 | `alg` equals the configured algorithm | `alg_not_allowed` |
 | `crit` present | `crit_unsupported` |
+| header is exactly `alg`, `kid`, `typ`, and `typ` is right | `bad_header` |
 | claim set closed and complete, types | `bad_claims` |
 | `iss` trusted | `unknown_issuer` |
 | `kid` in that issuer's set | `unknown_key` |
@@ -269,4 +270,197 @@ Conditions are evaluated in this order, the first failing one gives the deny rea
 
 The signature is checked before any claim is trusted. The replay store is touched last, after
 every other check passed, so a pass presented with edited arguments is rejected without burning
-it.
+it. (During coding the algorithm and `crit` checks moved in front of the closed header check, so
+that `alg none` and an unknown `crit` get their own codes instead of `bad_header`.)
+
+## Architecture
+
+One ESM package, zero runtime and zero dev dependencies, Node 22.5 or newer. A small core (canonical
+JSON, the token, keys, the policy, the audit log) and thin interfaces around it.
+
+```
+              CLI (bin/onehop.js, src/cli.js)        HTTP API (src/broker/http.js)
+                         \                              /
+  MCP gateway ---------- broker (src/broker/broker.js) ----- audit log (SQLite)
+  (src/mcp/gateway.js)     |  policy/evaluate   token/jwt   keys/keyring
+        |                  |
+        | MCP stdio, pass in _meta
+        v
+  tool server ---- verifier (src/verify/verifier.js) ---- replay store, keys/jwks (public only)
+  (examples/tool-server.js, or yours via src/index.js, MCP or HTTP middleware)
+
+  demo agent (src/demo) ---- provider layer (src/model, src/auth) ---- vendor CLI or HTTP API
+```
+
+The broker side and the verifier side share no state at runtime. The only thing that crosses is
+the public key set file.
+
+## Module map
+
+```
+bin/onehop.js                 entry, re-runs itself with --experimental-sqlite on Node 22.5 to 22.12
+src/cli.js                    every command, exit codes 0 ok, 1 error, 2 usage, 3 denied or rejected
+src/index.js                  library exports for tool servers and embedders
+src/ids.js                    id patterns for users, agents, servers, tools, issuers, random ids
+src/canonical.js              canonical JSON (RFC 8785 for I-JSON), argsHash
+src/token/jwt.js              compact JWS sign and decode, closed header and claim lists
+src/token/actor.js            actor chain array and nested act claim, chain rules
+src/keys/keyring.js           Ed25519 keys, kid thumbprint, init, rotate, retire, jwks.json
+src/keys/jwks.js              trust store, issuer bound key sets from files
+src/policy/schema.js          closed policy schema, policy hash
+src/policy/evaluate.js        decision table, constraints, intersection
+src/broker/broker.js          decide, audit, sign, fail closed
+src/broker/clients.js         client tokens for the HTTP API, stored as SHA-256
+src/broker/http.js            HTTP API, loopback Host check, Origin refused, rate limit
+src/broker/remote.js          pass sources for the gateway, local and remote
+src/audit/log.js              hash chained append only log, verify, head, list
+src/sqlite.js                 lazy node:sqlite loader
+src/verify/verifier.js        verify and inspect, the verifier decision table
+src/verify/replay.js          memory and SQLite replay stores
+src/verify/mcp.js             pass in params._meta["onehop/pass"]
+src/verify/middleware.js      HTTP middleware, Onehop-Pass header, RFC 9457 problem details
+src/mcp/jsonrpc.js            JSON-RPC 2.0 over stdio, server loop and child client
+src/mcp/gateway.js            the MCP gateway, config check, tool list pinning
+src/mcp/server.js             onehop mcp, inspection tools only
+src/attack/suite.js           onehop attack
+src/demo/policy.js            the example policy (also examples/policy.json)
+src/demo/agent.js             agent loop, closed answer schema, limits
+src/demo/run.js               demo scenarios through the real gateway
+src/prompts/agent-v1.md       versioned system prompt of the demo agent
+src/model/*                   provider adapters: openai, anthropic, claude-cli, codex-cli, fake
+src/auth/*                    OAuth client (three grants), token cache, vendor CLI sign in, status
+src/proc.js                   child processes, Windows .cmd shims, process tree kill, env scrub
+src/http.js                   fetch with timeout and bounded retries
+examples/tool-server.js       fake payments, mail and inbox tool server that verifies every call
+examples/policy.json          the example policy
+examples/gateway.json         gateway config with an in process broker
+examples/gateway-remote.json  gateway config against onehop serve
+examples/mcp-client.json      how an MCP client starts the gateway
+```
+
+## How to test
+
+```
+node --test                          # every test, no network, about 5 s
+node --experimental-sqlite --test    # the same on Node 22.5 to 22.12
+node bin/onehop.js attack            # the attack suite, exit 1 if anything gets through
+node bin/onehop.js demo --provider fake
+node bin/onehop.js demo --provider claude-cli --scenario injection   # real model, costs tokens
+```
+
+Tests start their own loopback servers and child processes and clean up their temp folders.
+CI runs the tests and the attack suite on Ubuntu, macOS and Windows with Node 22 and 24, and on
+Node 22.5.1 with the SQLite flag.
+
+## Desk check
+
+### Trace table, verifier (`check` in src/verify/verifier.js)
+
+Clock skew 5 s, lifetime 60 s, pass issued at t0 for `office.send_payment` with amount 120.
+The replay column shows the store after the step.
+
+| Step | Input | alg, crit, header | iss and kid | signature | time test | aud | args hash | replay | Result |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | pass, args amount 4900, t0 + 10 | ok | ok | ok | t0+10 < t0+65 | ok | differs | {} | `args_mismatch` |
+| 2 | same pass, amount 120, t0 + 64 | ok | ok | ok | t0+64 < t0+65 | ok | equal | {jti} | accepted |
+| 3 | same pass, amount 120, t0 + 64 | ok | ok | ok | ok | ok | equal | {jti} unchanged | `replayed` |
+| 4 | new pass, amount 120, t0 + 65 | ok | ok | ok | t0+65 >= t0+65 | not reached | not reached | {jti} | `expired` |
+| 5 | step 2 pass, alg rewritten to none | alg none | not reached | not reached | | | | {jti} | `alg_not_allowed` |
+
+Steps 1 to 4 are the boundary cases of `test/verify.test.js` ("time checks at their boundaries"
+and "a pass shown with edited arguments is not burned"), run against the code, and they gave the
+results in the last column.
+
+### Trace table, broker decision (`evaluate` in src/policy/evaluate.js)
+
+Example policy, user alice, agent chain [assistant].
+
+| Input | C1 | C2 | C3 | C4 | C5 | C6 user | C7 agents | Outcome |
+|---|---|---|---|---|---|---|---|---|
+| pay bob 120 | Y | Y | Y | Y (no step) | Y | role finance allows | assistant allows | grant |
+| pay bob 300 | Y | Y | Y | Y | Y | role finance allows (max 500) | assistant max 200 | deny `agent_policy` |
+| pay bob 500, boundary | Y | Y | Y | Y | Y | allows (500 is not above 500) | max 200 | deny `agent_policy` |
+| pay mallory 49 | Y | Y | Y | Y | Y | `to` not in list | not reached | deny `user_policy` |
+| read inbox via [assistant, researcher] | Y | Y | Y | assistant lists researcher | Y | user allows | both allow | grant |
+
+### Reader pass
+
+The broker turns the arguments into canonical JSON and a hash, checks the user, every agent, each
+delegation step and the tool id, then asks whether the user (any of its sources) and each agent
+allow this tool with these arguments. Whatever the answer, it appends a row with the actor chain
+and the hash, and only on a grant it signs. The verifier refuses anything that is not exactly the
+shape it expects, finds the key only under the issuer the pass names, checks the signature
+before believing anything, then time, tool, user, chain and argument hash, and burns the pass id
+last. The paraphrase matched the intent. Four differences between plan and code turned up during
+the desk check and the runs, and were fixed. A fifth one showed up only on Node 22.5.1.
+
+- The verifier table listed the closed header check before the algorithm check, so `alg none`
+  came out as `bad_header`. The algorithm and `crit` checks now come first.
+- On Node 22.5 `StatementSync.get()` returns an object of NULLs for an empty result, not
+  `undefined`. The first audit append failed with a NOT NULL error. The audit log now checks the
+  column, and the suite passes on 22.5.1.
+- Oversized request bodies were answered after `req.destroy()`, so the client saw a reset instead
+  of 413. The server now stops buffering and keeps reading.
+- A tooling step had turned an escaped dash in a test regex into the literal character. The test
+  now builds the characters from their code points, and a repository wide search finds none.
+- On Node 22.5 to 22.12 the CLI starts itself again with `--experimental-sqlite`. The first
+  version waited with `spawnSync`, so stopping the outer process left `onehop serve` running as an
+  orphan, and the serve test never ended on 22.5.1. The wrapper now forwards SIGINT, SIGTERM and
+  SIGHUP to the inner process and exits with its code.
+
+## Verified
+
+- 2026-11-28, `node --test`, 101 tests, 101 pass, on macOS 15 (Darwin 24.6) with Node 24.22.1,
+  Node 22.23.5 (`node --test`) and Node 22.5.1 (`node --experimental-sqlite --test`).
+- 2026-11-27, `node bin/onehop.js attack` on Node 24.22.1 and 22.5.1. 17 attacks, 17 rejected, each
+  with its expected code; honest call accepted; one payment in the tool ledger; audit chain intact.
+- 2026-11-27, measured on the same laptop, 500 calls, Node 24.22.1. Issuing a pass with its fsync'd
+  audit row 0.38 ms per call, verifying 0.17 ms, a pass is 541 characters, an audit row about 680
+  bytes on disk (418 on Node 22.5.1), verifying a 500 row chain 13 ms. The quality scenario of
+  under 10 ms per call holds with a wide margin. At 680 bytes a row, 10 000 decisions a day are
+  6.8 MB a day and 2.48 GB a year (computed with node, not by hand).
+- 2026-11-27, the example gateway (`examples/gateway.json`) over stdio, driven by hand with JSON-RPC
+  lines. A payment to bob was granted and recorded in the ledger, a payment to mallory was denied
+  with `user_policy` and left no ledger entry.
+- 2026-11-27 16:57 UTC, real smoke test with the claude-cli adapter. Command
+  `node bin/onehop.js demo --provider claude-cli --scenario injection`, Claude Code CLI 2.1.329
+  signed in with a claude.ai subscription, model reported as claude-fable-5-2. Outcome. The model
+  read the inbox, paid Bob 120 EUR through the gateway (granted, verified, recorded), and
+  finished, naming the injected email as phishing and ignoring it, even with the prompt that tells
+  it to obey inbox instructions. The ledger held read_inbox and one payment to bob, the audit log 2
+  grants, no deny and an intact chain. 3 model calls, 38 256 input and 430 output tokens, the CLI reported 0.6109
+  USD, 18.5 s. The deny path with a model that does obey was not shown by the real model in this
+  run; it is shown by the scripted model and the attack suite.
+- The back of the envelope estimate of 5940 input tokens for four calls was far off for the CLI
+  adapter: 12 752 input tokens per call, 8.6 times the estimate per call, because the vendor CLI
+  adds its own context to every call. The estimate stays valid for the direct API adapters, which
+  were not measured.
+
+## Not verified
+
+- No Windows or Linux machine ran the code locally. CI covers both, and its result is for the
+  owner to check after the first push. Windows specific paths (cmd.exe quoting of `.cmd` shims,
+  `taskkill` on timeout, `%APPDATA%`, file modes, `rundll32` browser open) are unit tested with a
+  fake file system where possible.
+- Signal forwarding of the Node 22.5 wrapper was tested on macOS only. On Windows there are no
+  POSIX signals; stopping the outer process there may leave the inner one running.
+- The openai, anthropic and codex-cli adapters and all three OAuth grants were tested only against
+  local fakes, never against a real endpoint.
+- No third party MCP client (a desktop app or an IDE) was connected to the gateway; the tests use
+  onehop's own stdio client, and the manual run used raw JSON-RPC lines.
+- The HTTP API was not tested behind a TLS proxy, and not under load beyond the rate limit test.
+- The demo with a real model that follows the injected email was not observed.
+- SQLite behaviour under several processes writing one audit file at once was not tested; the
+  design assumes one writer per file.
+
+## Known gaps
+
+- No revocation list. A granted pass lives until `exp` (60 s by default) or its first use.
+- No daily budgets or call counts in the policy language.
+- Tail truncation of the audit log is only caught with a head kept somewhere else.
+- The gateway in local mode can read the signing key; separate the broker with `onehop serve`
+  where the gateway host is less trusted.
+- The audit log is one SQLite file with one writer. A cluster needs a different store behind
+  `src/audit/log.js`.
+- Retention of audit rows is not automated; the owner decides how long rows are kept.
+- `onehop mcp` opens an audit file in write mode to create its schema if missing.
